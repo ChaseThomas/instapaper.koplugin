@@ -38,6 +38,8 @@ local session = {
     last_list = nil,
     finished = {},
     progress = {},
+    reading_sequence = 0,
+    reading_files = {},
 }
 
 -- Background sync (opening a book, Wi-Fi coming up, resume, closing) runs on
@@ -538,7 +540,9 @@ end
 
 function Instapaper:onInstapaperContinueList()
     if self:getLastList() then
-        self:continueLastList()
+        if not (self._ip_return_active and ReaderReturn.returnToList(self)) then
+            self:continueLastList()
+        end
         return true
     end
 
@@ -551,6 +555,10 @@ function Instapaper:onInstapaperContinueList()
         folder_id, folder_name = expired.folder_id, expired.folder_name
     elseif type(saved) == "table" and saved.value then
         folder_id, folder_name = saved.value, saved.text
+    end
+    if folder_id == "library" then
+        self:openLibrary("library")
+        return true
     end
     self:ensureOnlineAndLoggedIn(function()
         self:fetchAndShowArticles(folder_id, folder_name,
@@ -586,6 +594,19 @@ function Instapaper:init()
 end
 
 function Instapaper:onReaderReady()
+    local filepath = self.ui.document and self.ui.document.file
+    self._ip_reading = filepath and session.reading_files[filepath]
+    if self._ip_reading then
+        local mode = session.article_view_mode or "scroll"
+        if self.ui.view.view_mode ~= mode then
+            self.ui:handleEvent(Event:new("SetViewMode", mode))
+        end
+        local ok, err = pcall(ReaderReturn.setup, self)
+        if not ok then
+            logger.warn("Instapaper: reader controls setup failed", tostring(err))
+        end
+        return
+    end
     -- Reader modules have finished loading their normal sidecar position at this
     -- point. Apply a newer Instapaper position on the next UI tick.
     UIManager:nextTick(function()
@@ -984,6 +1005,16 @@ function Instapaper:onSuspend()
 end
 
 function Instapaper:onCloseDocument()
+    local reading = self._ip_reading
+    if reading then
+        session.article_view_mode = self.ui.view.view_mode
+        session.reading_files[reading.path] = nil
+        UIManager:nextTick(function()
+            self:deleteLocalArticle(reading.path)
+            lfs.rmdir(reading.dir)
+        end)
+        return
+    end
     -- CloseDocument is emitted while the reader still exposes the live reading
     -- position. Queue it, then send without holding the close up. The results
     -- come back after the reader is gone, so a finished article can be deleted.
@@ -1585,8 +1616,14 @@ function Instapaper:addToMainMenu(menu_items)
     menu_items.instapaper = {
         text = _("Instapaper"),
         sorting_hint = "tools",
-        sub_item_table_func = function()
-            return self:getMainMenuItems()
+        callback = function()
+            if self._ip_return_active and self._ip_reading then
+                ReaderReturn.returnToList(self)
+            elseif not self:isLoggedIn() then
+                self:showTokenDialog(function() self:openLibrary("library") end)
+            else
+                self:openLibrary("library")
+            end
         end,
     }
 end
@@ -2206,7 +2243,7 @@ function Instapaper:showLoginMethodDialog()
     UIManager:show(method_dialog)
 end
 
-function Instapaper:showTokenDialog()
+function Instapaper:showTokenDialog(on_success)
     self.token_dialog = MultiInputDialog:new{
         title = _("Instapaper access token"),
         fields = {
@@ -2232,7 +2269,11 @@ function Instapaper:showTokenDialog()
                         UIManager:close(self.token_dialog)
                         local token = util.trim(fields[1] or "")
                         if token ~= "" then
-                            self:tokenLogin(token)
+                            NetworkMgr:runWhenOnline(function()
+                                if self:tokenLogin(token) and on_success then
+                                    on_success()
+                                end
+                            end)
                         else
                             UIManager:show(InfoMessage:new{
                                 text = _("Access token is required."),
@@ -2345,10 +2386,12 @@ function Instapaper:tokenLogin(token)
         timeout = 1,
     })
 
-    local prev_t, prev_s, prev_c = self.oauth_token, self.oauth_token_secret, self.v2_confirmed
+    local prev_t, prev_s, prev_c, prev_version =
+        self.oauth_token, self.oauth_token_secret, self.v2_confirmed, self.api_version
     self.oauth_token, self.oauth_token_secret = token, nil
     -- Not confirmed yet, but there is no v1 to fall back to without a secret.
     self.v2_confirmed = false
+    self.api_version = "v2"
 
     local ok, data, code, err = self:apiRequestV2("GET", "/me")
     if ok then
@@ -2358,13 +2401,77 @@ function Instapaper:tokenLogin(token)
             text = _("Login successful!"),
             timeout = 2,
         })
-        return
+        return true
     end
 
     self.oauth_token, self.oauth_token_secret, self.v2_confirmed = prev_t, prev_s, prev_c
+    self.api_version = prev_version
     UIManager:show(InfoMessage:new{
         text = T(_("Login failed (%1)"), httpError(code, err)),
     })
+end
+
+-- Instapaper's Home endpoint excludes items filed in folders.
+function Instapaper:fetchLibrary(section)
+    local sections = { "archive" }
+    if section == "library" then
+        sections = { "unread" }
+        local folders, err = self:apiListFolders()
+        if not folders then return false, err end
+        for _, folder in ipairs(folders) do
+            sections[#sections + 1] = folder.value
+        end
+    end
+
+    local bookmarks, seen = {}, {}
+    for _, folder in ipairs(sections) do
+        local offset, limit = 0, self:usesV2() and 100 or 500
+        while true do
+            local ok, page, count, total = self:apiListBookmarks(folder, limit, offset)
+            if not ok then return false, page end
+            for _, bookmark in ipairs(page) do
+                local id = tostring(bookmark.bookmark_id)
+                if not seen[id] then
+                    seen[id] = true
+                    bookmarks[#bookmarks + 1] = bookmark
+                end
+            end
+            offset = offset + count
+            if not self:usesV2() or count == 0 or (total and offset >= total)
+                    or (not total and count < limit) then
+                break
+            end
+        end
+    end
+    return true, bookmarks
+end
+
+function Instapaper:openLibrary(section)
+    self:ensureOnlineAndLoggedIn(function()
+        self:runDetached(_("Loading Instapaper…"), function(this)
+            return this:fetchLibrary(section)
+        end, function(ok, bookmarks)
+            if not ok then
+                UIManager:show(InfoMessage:new{ text = T(_("Could not load Instapaper: %1"), bookmarks or "") })
+                return
+            end
+            self:showArticleMenu(bookmarks, section,
+                section == "library" and _("Library") or _("Archive"),
+                { focused = true, offset = #bookmarks, total = #bookmarks })
+        end)
+    end)
+end
+
+function Instapaper:sortLibrary(bookmarks)
+    local oldest = self.settings:readSetting("library_oldest_first") == true
+    table.sort(bookmarks, function(a, b)
+        local a_time, b_time = tonumber(a.time) or 0, tonumber(b.time) or 0
+        if a_time == b_time then
+            a_time, b_time = tonumber(a.bookmark_id) or 0, tonumber(b.bookmark_id) or 0
+        end
+        if oldest then return a_time < b_time end
+        return a_time > b_time
+    end)
 end
 
 function Instapaper:logout()
@@ -2520,7 +2627,7 @@ function Instapaper:continueLastList(opts)
         end
     end
 
-    if #bookmarks == 0 and not self:canFilterUnread(last.folder_id) then
+    if #bookmarks == 0 and not paging.focused and not self:canFilterUnread(last.folder_id) then
         self:ensureOnlineAndLoggedIn(function()
             self:fetchAndShowArticles(last.folder_id, last.folder_name)
         end)
@@ -2543,9 +2650,13 @@ function Instapaper:returnToListFromArticle()
     end
     -- The article is still open underneath, so CloseDocument has not run:
     -- record its progress and "When finished" now, for the list to show.
-    self:captureCurrentReadingProgress()
-    self:queueFinishedCurrentDocument()
-    self:backgroundSync()
+    if self._ip_reading then
+        session.article_view_mode = self.ui.view.view_mode
+    else
+        self:captureCurrentReadingProgress()
+        self:queueFinishedCurrentDocument()
+        self:backgroundSync()
+    end
     self:continueLastList({
         ignore_ttl = true,
         -- Leaving the list must not drop back into the article: that would
@@ -2561,6 +2672,9 @@ end
 -- article is picked from it.
 function Instapaper:showArticleMenu(bookmarks, folder_id, folder_name, paging, itemnumber, on_leave)
     local menu_title = folderTitle(folder_id, folder_name)
+    if paging.focused then
+        self:sortLibrary(bookmarks)
+    end
 
     -- Saved for "Continue"; bookmarks and paging are shared with this menu,
     -- so "Load more" and refresh keep it up to date.
@@ -2585,7 +2699,7 @@ function Instapaper:showArticleMenu(bookmarks, folder_id, folder_name, paging, i
     end
 
     local function hasMore()
-        if not self:usesV2() then
+        if paging.focused or not self:usesV2() then
             return false
         end
         if paging.total then
@@ -2606,7 +2720,7 @@ function Instapaper:showArticleMenu(bookmarks, folder_id, folder_name, paging, i
 
     local function buildItems()
         local menu_items = {}
-        if self:canFilterUnread(folder_id) and #bookmarks == 0 and not hasMore() then
+        if (paging.focused or self:canFilterUnread(folder_id)) and #bookmarks == 0 and not hasMore() then
             menu_items[1] = { text = _("No articles found."), dim = true, select_enabled = false }
         end
         for _, bm in ipairs(bookmarks) do
@@ -2625,11 +2739,17 @@ function Instapaper:showArticleMenu(bookmarks, folder_id, folder_name, paging, i
                 _bookmark = bm,
                 callback = function()
                     NetworkMgr:runWhenOnline(function()
-                        self:downloadAndOpenArticle(bm, menu)
+                        if paging.focused then
+                            self:readOnlineArticle(bm, menu, folder_id == "archive")
+                        else
+                            self:downloadAndOpenArticle(bm, menu)
+                        end
                     end)
                 end,
                 hold_callback = function()
-                    self:showArticleActions(bm, menu, folder_id)
+                    if not paging.focused then
+                        self:showArticleActions(bm, menu, folder_id)
+                    end
                 end,
                 hold_keep_menu_open = true,
             }
@@ -2783,16 +2903,70 @@ function Instapaper:showArticleMenu(bookmarks, folder_id, folder_name, paging, i
         NetworkMgr:runWhenOnline(function() refresh(false) end)
     end
 
+    local function showLibraryActions()
+        local dialog
+        local function action(text, callback)
+            return { { text = text, callback = function()
+                UIManager:close(dialog)
+                callback()
+            end } }
+        end
+        local function reload(section)
+            self:runDetached(_("Loading Instapaper…"), function(this)
+                return this:fetchLibrary(section)
+            end, function(ok, result)
+                if not ok then
+                    UIManager:show(InfoMessage:new{ text = T(_("Could not load Instapaper: %1"), result or "") })
+                    return
+                end
+                UIManager:close(menu)
+                self:showArticleMenu(result, section,
+                    section == "library" and _("Library") or _("Archive"),
+                    { focused = true, offset = #result, total = #result }, 1, on_leave)
+            end)
+        end
+        local oldest = self.settings:readSetting("library_oldest_first") == true
+        dialog = ButtonDialog:new{
+            title = _("Instapaper"),
+            buttons = {
+                action(oldest and _("Sort newest first") or _("Sort oldest first"), function()
+                    self.settings:saveSetting("library_oldest_first", not oldest)
+                    self.settings:flush()
+                    self:sortLibrary(bookmarks)
+                    menu:switchItemTable(buildTitle(), buildItems(), 1)
+                    remember(1)
+                    UIManager:setDirty(nil, "full")
+                end),
+                action(folder_id == "archive" and _("Library") or _("Archive"), function()
+                    self:ensureOnlineAndLoggedIn(function()
+                        reload(folder_id == "archive" and "library" or "archive")
+                    end)
+                end),
+                action(_("Refresh"), function()
+                    self:ensureOnlineAndLoggedIn(function() reload(folder_id) end)
+                end),
+                action(_("Change access token"), function()
+                    self:showTokenDialog(function() reload(folder_id) end)
+                end),
+            },
+        }
+        UIManager:show(dialog)
+    end
+
     local can_filter = self:canFilterUnread(folder_id)
     menu = Menu:new{
         title = buildTitle(),
         item_table = buildItems(),
         is_borderless = true,
         is_popout = false,
+        multilines_forced = paging.focused,
+        items_per_page = paging.focused and 9 or nil,
         title_bar_fm_style = true,
-        title_bar_left_icon = can_filter and "appbar.menu" or "cre.render.reload",
+        title_bar_left_icon = (paging.focused or can_filter) and "appbar.menu" or "cre.render.reload",
         onLeftButtonTap = function()
-            if can_filter then
+            if paging.focused then
+                showLibraryActions()
+            elseif can_filter then
                 self:showUnreadTagActions(applyTagFilter, refreshFromHeader)
             else
                 refreshFromHeader()
@@ -3171,6 +3345,88 @@ function Instapaper:openDownloadedArticle(filepath)
     ReaderReturn.markArticle(filepath)
     local ReaderUI = require("apps/reader/readerui")
     ReaderUI:showReader(filepath)
+end
+
+function Instapaper:readOnlineArticle(bookmark, list_menu, archived)
+    local Epub = require("instapaper_epub")
+    local root = DataStorage:getFullDataDir() .. "/.instapaper-reading"
+    lfs.mkdir(root)
+    local dir
+    repeat
+        session.reading_sequence = session.reading_sequence + 1
+        dir = string.format("%s/%d-%d", root, os.time(), session.reading_sequence)
+    until not lfs.attributes(dir)
+    if not lfs.mkdir(dir) then
+        UIManager:show(InfoMessage:new{ text = _("Could not prepare the article.") })
+        return
+    end
+    local path = Epub.buildEpubPath(dir, bookmark)
+    local function cleanup()
+        os.remove(path)
+        os.remove(path .. ".tmp")
+        os.remove(path .. ".tmp.cover.png")
+        lfs.rmdir(dir)
+    end
+    self:runDetached(_("Opening article…"), function(this)
+        local html, err = this:fetchArticleHtml(bookmark)
+        if not html then return nil, err end
+        return Epub.createEpub(bookmark, html, dir, true, false)
+    end, function(filepath, err)
+        if not filepath then
+            cleanup()
+            UIManager:show(InfoMessage:new{ text = T(_("Could not open the article: %1"), err or "") })
+            return
+        end
+        if not UIManager:isWidgetShown(list_menu) then
+            cleanup()
+            return
+        end
+        list_menu._picked = true
+        list_menu.close_callback()
+        session.reading_files[filepath] = {
+            path = filepath, dir = dir, id = bookmark.bookmark_id, archived = archived,
+        }
+        local doc_settings = require("docsettings"):open(filepath)
+        doc_settings:saveSetting("copt_view_mode", session.article_view_mode == "page" and 0 or 1)
+        doc_settings:flush()
+        self:openDownloadedArticle(filepath)
+    end, cleanup)
+end
+
+function Instapaper:archiveOpenArticle()
+    local reading = self._ip_reading
+    if not reading or reading.archived or reading.archiving then return end
+    local function finish()
+        reading.archiving = false
+    end
+    self:ensureOnlineAndLoggedIn(function()
+        if reading.archiving or reading.archived then return end
+        reading.archiving = true
+        self:runDetached(_("Archiving…"), function(this)
+            return this:apiBookmarkAction("archive", reading.id)
+        end, function(ok, err)
+            finish()
+            if not ok then
+                UIManager:show(InfoMessage:new{ text = T(_("Could not archive: %1"), err or "") })
+                return
+            end
+            reading.archived = true
+            local last = self:getLastList(true)
+            if last and last.folder_id == "library" then
+                for i, bookmark in ipairs(last.bookmarks) do
+                    if tostring(bookmark.bookmark_id) == tostring(reading.id) then
+                        table.remove(last.bookmarks, i)
+                        break
+                    end
+                end
+                last.paging.offset = #last.bookmarks
+                last.paging.total = #last.bookmarks
+            end
+            if self.ui and self.ui.document and self.ui.document.file == reading.path then
+                ReaderReturn.returnToList(self)
+            end
+        end, finish)
+    end)
 end
 
 --------------------------------------------------------------------

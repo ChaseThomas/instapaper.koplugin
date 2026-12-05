@@ -168,15 +168,15 @@ end
 local ButtonOverlay = {}
 ButtonOverlay.__index = ButtonOverlay
 
-function ButtonOverlay.new()
+function ButtonOverlay.new(archive)
     local icon_size = Screen:scaleBySize(18)
-    local frame = FrameContainer:new{
-        background = Blitbuffer.COLOR_WHITE,
-        bordersize = Size.border.button,
-        radius = Size.radius.button,
-        padding = Size.padding.button,
-        margin = 0,
-        HorizontalGroup:new{
+    local text = TextWidget:new{
+        text = archive and _("Archive") or "Insta",
+        face = Font:getFace("cfont", 14),
+    }
+    local contents = text
+    if not archive then
+        contents = HorizontalGroup:new{
             align = "center",
             IconWidget:new{
                 icon = "chevron.left",
@@ -185,13 +185,18 @@ function ButtonOverlay.new()
                 alpha = true,
             },
             HorizontalSpan:new{ width = Size.span.horizontal_small },
-            TextWidget:new{
-                text = "Insta",
-                face = Font:getFace("cfont", 14),
-            },
-        },
+            text,
+        }
+    end
+    local frame = FrameContainer:new{
+        background = Blitbuffer.COLOR_WHITE,
+        bordersize = Size.border.button,
+        radius = Size.radius.button,
+        padding = Size.padding.button,
+        margin = 0,
+        contents,
     }
-    return setmetatable({ frame = frame }, ButtonOverlay)
+    return setmetatable({ frame = frame, archive = archive }, ButtonOverlay)
 end
 
 -- ReaderView assigns .view to every view module it registers, so a bottom
@@ -211,7 +216,7 @@ function ButtonOverlay:getGeom()
     local size = self.frame:getSize()
     local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
     local gap = Size.padding.large
-    local corner = ReaderReturn.getCorner()
+    local corner = self.archive and "bottom_right" or ReaderReturn.getCorner()
     local x = gap
     local y = gap
     if corner == "top_right" or corner == "bottom_right" then
@@ -309,14 +314,15 @@ end
 --------------------------------------------------------------------
 
 local function installButton(plugin)
-    if ReaderReturn.getCorner() == "off" or not ReaderReturn.isOn("button") then
+    if plugin._ip_reading and plugin._ip_reading.archived then return end
+    if not plugin._ip_reading and (ReaderReturn.getCorner() == "off" or not ReaderReturn.isOn("button")) then
         return
     end
     local view = plugin.ui and plugin.ui.view
     if not view or type(view.registerViewModule) ~= "function" then
         return
     end
-    local overlay = ButtonOverlay.new()
+    local overlay = ButtonOverlay.new(plugin._ip_reading ~= nil)
     -- registerViewModule sets overlay.view, which getGeom needs to clear the
     -- status bar in a bottom corner: register before measuring.
     view:registerViewModule("instapaper_return", overlay)
@@ -335,7 +341,7 @@ local function installButton(plugin)
 end
 
 local function installTouchZone(plugin)
-    if ReaderReturn.getCorner() == "off" then
+    if not plugin._ip_reading and ReaderReturn.getCorner() == "off" then
         return
     end
     local ui = plugin.ui
@@ -346,6 +352,7 @@ local function installTouchZone(plugin)
     local screen_w, screen_h = Screen:getWidth(), Screen:getHeight()
     local zone
     local overlay = plugin._ip_return_overlay
+    if plugin._ip_reading and not overlay then return end
     if overlay then
         -- Hit area == the visible button plus a finger-sized margin.
         local geom = overlay:getGeom()
@@ -391,6 +398,10 @@ local function installTouchZone(plugin)
                 "tap_backward",
             },
             handler = function()
+                if plugin._ip_reading then
+                    plugin:archiveOpenArticle()
+                    return true
+                end
                 return ReaderReturn.returnToList(plugin)
             end,
         },
@@ -553,6 +564,33 @@ local function showFirstRunHint()
     UIManager:show(Notification:new{ text = text })
 end
 
+-- Reuse KOReader's top-menu exit action while an online article is open.
+-- The core menu rebuilds its buttons on demand, so update both the current
+-- item and the instance factory. Regular books keep the stock file browser.
+local function installMenuBack(plugin)
+    local menu = plugin.ui.menu
+    local original = menu and menu.getDefaultMenuButtons
+    if not menu then return end
+    local function redirect(item)
+        if not item then return end
+        local fallback = item.callback
+        item.icon = "chevron.left"
+        item.callback = function()
+            menu:onTapCloseMenu()
+            if not ReaderReturn.returnToList(plugin) and fallback then fallback() end
+        end
+    end
+    if type(original) == "function" then
+        menu.getDefaultMenuButtons = function(this, ...)
+            local buttons = original(this, ...)
+            redirect(buttons.filemanager)
+            return buttons
+        end
+    end
+    redirect(menu.menu_items and menu.menu_items.filemanager)
+    menu.tab_item_table = nil
+end
+
 --------------------------------------------------------------------
 -- Entry point (called from Instapaper:onReaderReady)
 --------------------------------------------------------------------
@@ -569,6 +607,13 @@ function ReaderReturn.setup(plugin)
 
     plugin._ip_return_active = true
 
+    if plugin._ip_reading then
+        try("installing reader menu Back", installMenuBack, plugin)
+        try("installing Archive button", installButton, plugin)
+        try("installing Archive tap zone", installTouchZone, plugin)
+        try("installing the Back key hook", installBackKey, plugin)
+        return
+    end
     try("installing the button", installButton, plugin)
     try("installing the tap zone", installTouchZone, plugin)
     try("installing the end-of-article hook", installEndOfBook, plugin)

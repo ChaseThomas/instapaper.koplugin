@@ -1,5 +1,28 @@
 # Instapaper Plugin for KOReader
 
+## Kindle reading edition
+
+1. On a Kindle with KOReader already installed, copy the extracted `instapaper.koplugin`
+   folder to `koreader/plugins/` over USB and restart KOReader. This edition uses the
+   same plugin name as the upstream edition.
+2. Open **Tools → Instapaper**. On first use, enter a personal access token from
+   [Instapaper Applications](https://www.instapaper.com/developers/applications).
+3. Tap an article to read it with inline images. Articles open in continuous mode
+   by default. To use KOReader's tap zones for page turns, choose **Page** in the
+   bottom reading menu. The choice carries over to other articles in the same session.
+4. Tap the top of the article, then the back arrow to return to the same list page.
+   Tap **Archive** in the article to archive it on Instapaper and return to the list.
+
+The list combines Home and unread articles filed in folders. Its toolbar menu
+offers newest/oldest sorting, Archive, and Refresh. The Kindle connects directly
+to Instapaper on Wi-Fi. KOReader reads a temporary EPUB that the plugin removes on
+normal document close.
+
+## Upstream documentation
+
+The sections below describe the original plugin, including its separate download
+and file-management menus.
+
 Download and read articles from your Instapaper account directly in KOReader.
 
 ## Features
